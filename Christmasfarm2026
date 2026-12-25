@@ -1,0 +1,1223 @@
+-- ChillHub TSB Gingerbread Farm
+-- Standalone build (no Chillui). UI, invisibility and server-hop logic modeled on GarouFarm.lua.
+-- Invisibility (animation displacement + local ghost) is ALWAYS active.
+-- When a death gingerbread drop exists, teleport to it, collect, then teleport back to SAFE_POSITION.
+
+local REEXEC_URL = "" -- optional: raw URL of this script, used to resume after a server hop
+
+local SAFE_POSITION = Vector3.new(11, 1855, 25225)
+local GINGERBREAD_TAG = "GroundGingerbread"
+local DROPS_FOLDER_PATH = { "Thrown", "GingerbreadDrops" }
+local PREFERRED_SOURCE = "Death"
+local MAX_DROP_DWELL = 3.0
+local NO_DROP_HOP_SECONDS = 90
+local LOW_PLAYER_COUNT = 4
+local HOP_AFTER_SECONDS = 420
+
+local INVIS_ANIM_ID = "rbxassetid://71181015443030"
+local INVIS_ANIM_TIME = 13.45
+local INVIS_LOCAL_TRANSPARENCY = 0.5
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local TweenService = game:GetService("TweenService")
+local CollectionService = game:GetService("CollectionService")
+local TeleportService = game:GetService("TeleportService")
+local HttpService = game:GetService("HttpService")
+local StarterGui = game:GetService("StarterGui")
+
+local LocalPlayer = Players.LocalPlayer
+
+-- ---------------------------------------------------------------------------
+-- Settings persistence (same layout style as GarouFarm)
+-- ---------------------------------------------------------------------------
+local REGIONS = {
+	"United States", "Singapore", "Germany", "Japan", "United Kingdom",
+	"France", "Netherlands", "Brazil", "India", "Australia",
+}
+
+local settingsDir = "ChillHub/GingerbreadFarm/" .. LocalPlayer.Name
+local settingsPath = settingsDir .. "/settings.json"
+local settings = {
+	country = REGIONS[1],
+	doServerHop = true,
+	renderEnabled = false,
+}
+
+local function ensureSettingsFolder()
+	if type(isfolder) ~= "function" or type(makefolder) ~= "function" then return end
+	pcall(function()
+		if not isfolder("ChillHub") then makefolder("ChillHub") end
+		if not isfolder("ChillHub/GingerbreadFarm") then makefolder("ChillHub/GingerbreadFarm") end
+		if not isfolder(settingsDir) then makefolder(settingsDir) end
+	end)
+end
+
+local function saveSettings()
+	if type(writefile) ~= "function" then return end
+	ensureSettingsFolder()
+	local ok, encoded = pcall(function()
+		return HttpService:JSONEncode(settings)
+	end)
+	if ok then
+		pcall(writefile, settingsPath, encoded)
+	end
+end
+
+local function loadSettings()
+	if type(isfile) ~= "function" or type(readfile) ~= "function" then return end
+	if not isfile(settingsPath) then return end
+	local ok, raw = pcall(readfile, settingsPath)
+	if not ok then return end
+	local ok2, decoded = pcall(function()
+		return HttpService:JSONDecode(raw)
+	end)
+	if ok2 and type(decoded) == "table" then
+		for k, v in pairs(decoded) do
+			settings[k] = v
+		end
+	end
+end
+loadSettings()
+
+if getgenv().DoServerHop ~= nil then
+	settings.doServerHop = getgenv().DoServerHop == true
+end
+if getgenv().renderEnabled ~= nil then
+	settings.renderEnabled = getgenv().renderEnabled == true
+end
+
+-- ---------------------------------------------------------------------------
+-- Farm state
+-- ---------------------------------------------------------------------------
+local getgenv_ = getgenv()
+local Farm = {
+	enabled = false,
+	stateText = "Idle",
+	activity = "Hiding",
+	sessionStart = getgenv_.SavedSessionStart or os.time(),
+	timeFarmed = getgenv_.TimeFarmed or 0,
+	collected = 0,
+	totalCollected = getgenv_.SavedTotalCollected or 0,
+	dropsSeen = 0,
+	lastDropAt = os.clock(),
+	lastGingerbread = tonumber(LocalPlayer:GetAttribute("Gingerbread")) or 0,
+	currentDrop = nil,
+	dropEnterAt = 0,
+	moveTarget = CFrame.new(SAFE_POSITION),
+	forceSafeOnce = false,
+}
+
+local function getGingerbreadCount()
+	return tonumber(LocalPlayer:GetAttribute("Gingerbread")) or 0
+end
+Farm.lastGingerbread = getGingerbreadCount()
+
+LocalPlayer:GetAttributeChangedSignal("Gingerbread"):Connect(function()
+	local nowCount = getGingerbreadCount()
+	if nowCount > Farm.lastGingerbread then
+		local gained = nowCount - Farm.lastGingerbread
+		Farm.collected = Farm.collected + gained
+		Farm.totalCollected = Farm.totalCollected + gained
+		getgenv_.SavedTotalCollected = Farm.totalCollected
+		getgenv_.TimeFarmed = Farm.timeFarmed
+	end
+	Farm.lastGingerbread = nowCount
+end)
+
+-- ---------------------------------------------------------------------------
+-- Invisibility (ALWAYS active): animation displacement + local ghosting.
+-- Uses the same animation (71181015443030 @ 13.45) as ChillHubV9 / GarouFarm.
+-- Unlike a 9e9 desync this keeps the real character position on the server,
+-- so walking/teleporting onto a gingerbread drop actually collects it.
+-- ---------------------------------------------------------------------------
+local Invis = {
+	track = nil,
+	animHumanoid = nil,
+	busy = false,
+	ghostConns = {},
+	localTrans = {},
+}
+
+local function applyLocalGhost(char)
+	if not char then return end
+	for _, obj in ipairs(char:GetDescendants()) do
+		if obj:IsA("BasePart") and obj.Name ~= "HumanoidRootPart" then
+			if obj.Transparency ~= 1 and not obj.Name:lower():find("hitbox") then
+				if obj.LocalTransparencyModifier ~= INVIS_LOCAL_TRANSPARENCY then
+					obj.LocalTransparencyModifier = INVIS_LOCAL_TRANSPARENCY
+				end
+			end
+		end
+	end
+end
+
+local function stopInvisAnim()
+	if Invis.track then
+		pcall(function()
+			if Invis.track.IsPlaying then Invis.track:Stop() end
+			Invis.track:Destroy()
+		end)
+		Invis.track = nil
+	end
+	Invis.animHumanoid = nil
+end
+
+local function hookGhosting(char)
+	for _, conn in ipairs(Invis.ghostConns) do
+		pcall(function() conn:Disconnect() end)
+	end
+	table.clear(Invis.ghostConns)
+	table.clear(Invis.localTrans)
+
+	pcall(function() char:SetAttribute("NoHeadLerp", true) end)
+	applyLocalGhost(char)
+
+	local conn = char.DescendantAdded:Connect(function(obj)
+		if obj:IsA("BasePart") and obj.Name ~= "HumanoidRootPart"
+			and obj.Transparency ~= 1 and not obj.Name:lower():find("hitbox") then
+			pcall(function() obj.LocalTransparencyModifier = INVIS_LOCAL_TRANSPARENCY end)
+		end
+	end)
+	table.insert(Invis.ghostConns, conn)
+end
+
+local function hookCharacter(char)
+	if not char then return end
+	hookGhosting(char)
+end
+hookCharacter(LocalPlayer.Character)
+LocalPlayer.CharacterAdded:Connect(function(char)
+	stopInvisAnim()
+	task.defer(hookCharacter, char)
+end)
+
+-- ---------------------------------------------------------------------------
+-- Gingerbread drop discovery
+-- ---------------------------------------------------------------------------
+local function parseRestPosition(rest)
+	if typeof(rest) == "CFrame" then
+		return rest.Position
+	end
+	if type(rest) == "string" then
+		local nums = {}
+		for token in rest:gmatch("[-+]?%d*%.?%d+[eE]?[-+]?%d*") do
+			local n = tonumber(token)
+			if n then
+				table.insert(nums, n)
+				if #nums >= 3 then break end
+			end
+		end
+		if #nums >= 3 then
+			return Vector3.new(nums[1], nums[2], nums[3])
+		end
+	end
+	return nil
+end
+
+local function getDropsFolder()
+	local thrown = workspace:FindFirstChild(DROPS_FOLDER_PATH[1])
+	return thrown and thrown:FindFirstChild(DROPS_FOLDER_PATH[2])
+end
+
+local function getValidDrops()
+	local now = workspace:GetServerTimeNow()
+	local drops = {}
+
+	local tagged = CollectionService:GetTagged(GINGERBREAD_TAG)
+	for _, inst in ipairs(tagged) do
+		table.insert(drops, inst)
+	end
+	-- Fallback if the tag is missing on some drop instances
+	local folder = getDropsFolder()
+	if folder then
+		for _, inst in ipairs(folder:GetChildren()) do
+			if not table.find(drops, inst) then
+				table.insert(drops, inst)
+			end
+		end
+	end
+
+	local valid = {}
+	for _, inst in ipairs(drops) do
+		if inst and inst.Parent then
+			local name = tostring(inst.Name or "")
+			if name == "Gingerbread" or inst:HasTag(GINGERBREAD_TAG) then
+				local rest = inst:GetAttribute("Rest")
+				local pos = parseRestPosition(rest)
+				local expire = tonumber(inst:GetAttribute("Expire"))
+				if pos and (not expire or expire > now) then
+					local source = tostring(inst:GetAttribute("Source") or "")
+					local kind = tostring(inst:GetAttribute("Kind") or "")
+					if kind == "" or kind:lower():find("cookie", 1, true) then
+						table.insert(valid, {
+							inst = inst,
+							position = pos,
+							source = source,
+							isDeath = source:lower() == PREFERRED_SOURCE:lower(),
+						})
+					end
+				end
+			end
+		end
+	end
+	return valid
+end
+
+local function pickBestDrop(valid)
+	if #valid == 0 then return nil end
+	local char = LocalPlayer.Character
+	local hrp = char and char:FindFirstChild("HumanoidRootPart")
+	local from = hrp and hrp.Position or SAFE_POSITION
+
+	-- Prefer death drops; among them choose nearest to the player.
+	local best, bestDist = nil, math.huge
+	for _, d in ipairs(valid) do
+		local score = (d.position - from).Magnitude
+		if not d.isDeath then score = score + 100000 end
+		if score < bestDist then
+			bestDist = score
+			best = d
+		end
+	end
+	return best
+end
+
+-- ---------------------------------------------------------------------------
+-- UI (same visual design / layout as GarouFarm.lua, no Chillui)
+-- ---------------------------------------------------------------------------
+local UI = {}
+do
+	local WINDOW_W, WINDOW_H = 680, 400
+	local palette = {
+		bg = Color3.fromRGB(17, 13, 16),
+		panel = Color3.fromRGB(26, 21, 24),
+		card = Color3.fromRGB(35, 28, 32),
+		hover = Color3.fromRGB(52, 41, 46),
+		line = Color3.fromRGB(255, 240, 236),
+		text = Color3.fromRGB(246, 235, 231),
+		muted = Color3.fromRGB(183, 155, 148),
+		accentA = Color3.fromRGB(224, 92, 84),
+		accentB = Color3.fromRGB(255, 138, 118),
+		good = Color3.fromRGB(74, 186, 110),
+		bad = Color3.fromRGB(224, 74, 74),
+		off = Color3.fromRGB(58, 50, 55),
+	}
+
+	local function make(class, props)
+		local inst = Instance.new(class)
+		local parent = props.Parent
+		for k, v in pairs(props) do
+			if k ~= "Parent" then
+				inst[k] = v
+			end
+		end
+		inst.Parent = parent
+		return inst
+	end
+
+	local function corner(parent, radius)
+		return make("UICorner", { CornerRadius = UDim.new(0, radius), Parent = parent })
+	end
+
+	local function stroke(parent, color, thickness, transparency)
+		return make("UIStroke", {
+			Color = color or palette.line,
+			Thickness = thickness or 1,
+			Transparency = transparency or 0.92,
+			ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
+			Parent = parent,
+		})
+	end
+
+	local function label(parent, text, size, color, font, align)
+		return make("TextLabel", {
+			BackgroundTransparency = 1,
+			Text = text,
+			TextSize = size,
+			TextColor3 = color,
+			Font = font or Enum.Font.Gotham,
+			TextXAlignment = align or Enum.TextXAlignment.Left,
+			ZIndex = 53,
+			Parent = parent,
+		})
+	end
+
+	local function hoverTint(btn, hoverColor)
+		btn.MouseEnter:Connect(function()
+			TweenService:Create(btn, TweenInfo.new(0.15), { BackgroundColor3 = hoverColor }):Play()
+		end)
+		btn.MouseLeave:Connect(function()
+			TweenService:Create(btn, TweenInfo.new(0.15), { BackgroundColor3 = palette.card }):Play()
+		end)
+	end
+
+	local function fade(btn, prop, value, duration)
+		TweenService:Create(btn, TweenInfo.new(duration or 0.15), { [prop] = value }):Play()
+	end
+
+	pcall(function()
+		local core = game:GetService("CoreGui")
+		local old = core:FindFirstChild("ChillHubGingerbreadFarm")
+		if old then old:Destroy() end
+	end)
+
+	local screenGui = make("ScreenGui", {
+		Name = "ChillHubGingerbreadFarm",
+		ResetOnSpawn = false,
+		DisplayOrder = 999,
+		ZIndexBehavior = Enum.ZIndexBehavior.Global,
+		IgnoreGuiInset = true,
+		Parent = game:GetService("CoreGui"),
+	})
+	UI.screenGui = screenGui
+
+	local window = make("Frame", {
+		Name = "Window",
+		Size = UDim2.new(0, WINDOW_W, 0, WINDOW_H),
+		Position = UDim2.new(0.5, 0, 0.5, 0),
+		AnchorPoint = Vector2.new(0.5, 0.5),
+		BackgroundColor3 = palette.bg,
+		BorderSizePixel = 0,
+		ClipsDescendants = true,
+		ZIndex = 50,
+		Parent = screenGui,
+	})
+	UI.window = window
+	corner(window, 10)
+	stroke(window, palette.line, 1, 0.88)
+	make("UIGradient", {
+		Color = ColorSequence.new(Color3.fromRGB(31, 23, 27), Color3.fromRGB(13, 10, 12)),
+		Rotation = 90,
+		Parent = window,
+	})
+
+	local topGlow = make("Frame", {
+		Size = UDim2.new(1, -24, 0, 2),
+		Position = UDim2.new(0, 12, 0, 0),
+		BackgroundColor3 = Color3.new(1, 1, 1),
+		BorderSizePixel = 0,
+		ZIndex = 60,
+		Parent = window,
+	})
+	corner(topGlow, 1)
+	make("UIGradient", { Color = ColorSequence.new(palette.accentA, palette.accentB), Parent = topGlow })
+
+	local uiScale = make("UIScale", { Parent = window })
+	UI.uiScale = uiScale
+
+	-- Header
+	local header = make("Frame", {
+		Size = UDim2.new(1, 0, 0, 46),
+		BackgroundTransparency = 1,
+		ZIndex = 51,
+		Parent = window,
+	})
+	make("Frame", {
+		Size = UDim2.new(1, -28, 0, 1),
+		Position = UDim2.new(0, 14, 1, -1),
+		BackgroundColor3 = palette.line,
+		BackgroundTransparency = 0.92,
+		BorderSizePixel = 0,
+		ZIndex = 51,
+		Parent = header,
+	})
+
+	do
+		local brandRow = make("Frame", {
+			Size = UDim2.new(0, 0, 1, 0),
+			AutomaticSize = Enum.AutomaticSize.X,
+			Position = UDim2.new(0, 16, 0, 0),
+			BackgroundTransparency = 1,
+			ZIndex = 52,
+			Parent = header,
+		})
+		make("UIListLayout", {
+			FillDirection = Enum.FillDirection.Horizontal,
+			VerticalAlignment = Enum.VerticalAlignment.Center,
+			SortOrder = Enum.SortOrder.LayoutOrder,
+			Padding = UDim.new(0, 8),
+			Parent = brandRow,
+		})
+
+		local icon = make("Frame", {
+			Size = UDim2.new(0, 26, 0, 26),
+			BackgroundColor3 = Color3.new(1, 1, 1),
+			BorderSizePixel = 0,
+			LayoutOrder = 1,
+			ZIndex = 54,
+			Parent = brandRow,
+		})
+		corner(icon, 7)
+		make("UIGradient", { Color = ColorSequence.new(palette.accentA, palette.accentB), Rotation = 45, Parent = icon })
+		make("TextLabel", {
+			Size = UDim2.new(1, 0, 1, 0),
+			BackgroundTransparency = 1,
+			Text = "C",
+			TextColor3 = Color3.new(1, 1, 1),
+			TextSize = 16,
+			Font = Enum.Font.GothamBold,
+			TextXAlignment = Enum.TextXAlignment.Center,
+			TextYAlignment = Enum.TextYAlignment.Center,
+			ZIndex = 55,
+			Parent = icon,
+		})
+
+		local brand = label(brandRow, "ChillHub Gingerbread Farm", 16, Color3.new(1, 1, 1), Enum.Font.GothamBold)
+		brand.Size = UDim2.new(0, 0, 0, 24)
+		brand.AutomaticSize = Enum.AutomaticSize.X
+		brand.LayoutOrder = 2
+		make("UIGradient", { Color = ColorSequence.new(palette.text, palette.accentB), Parent = brand })
+	end
+
+	local closeBtn = make("TextButton", {
+		Size = UDim2.new(0, 22, 0, 22),
+		AnchorPoint = Vector2.new(1, 0.5),
+		Position = UDim2.new(1, -14, 0.5, 0),
+		BackgroundColor3 = palette.card,
+		BorderSizePixel = 0,
+		AutoButtonColor = false,
+		Text = "X",
+		Font = Enum.Font.GothamBold,
+		TextSize = 12,
+		TextColor3 = palette.muted,
+		ZIndex = 56,
+		Parent = header,
+	})
+	corner(closeBtn, 11)
+
+	local minBtn = make("TextButton", {
+		Size = UDim2.new(0, 22, 0, 22),
+		AnchorPoint = Vector2.new(1, 0.5),
+		Position = UDim2.new(1, -44, 0.5, 0),
+		BackgroundColor3 = palette.card,
+		BorderSizePixel = 0,
+		AutoButtonColor = false,
+		Text = "-",
+		Font = Enum.Font.GothamBold,
+		TextSize = 14,
+		TextColor3 = palette.muted,
+		ZIndex = 56,
+		Parent = header,
+	})
+	corner(minBtn, 11)
+	closeBtn.MouseEnter:Connect(function() fade(closeBtn, "TextColor3", Color3.new(1, 1, 1)) end)
+	closeBtn.MouseLeave:Connect(function() fade(closeBtn, "TextColor3", palette.muted) end)
+
+	do
+		local badge = make("Frame", {
+			Size = UDim2.new(0, 116, 0, 26),
+			AnchorPoint = Vector2.new(1, 0.5),
+			Position = UDim2.new(1, -72, 0.5, 0),
+			BackgroundColor3 = Color3.new(1, 1, 1),
+			BackgroundTransparency = 0.88,
+			BorderSizePixel = 0,
+			ZIndex = 52,
+			Parent = header,
+		})
+		corner(badge, 4)
+		local bStroke = stroke(badge, Color3.new(1, 1, 1), 1, 0.7)
+		make("UIGradient", { Color = ColorSequence.new(palette.accentA, palette.accentB), Parent = bStroke })
+		make("TextLabel", {
+			Size = UDim2.new(0, 62, 1, 0),
+			Position = UDim2.new(0, 37, 0, 0),
+			BackgroundTransparency = 1,
+			Text = "v1.0",
+			TextSize = 11,
+			TextColor3 = Color3.new(1, 1, 1),
+			Font = Enum.Font.GothamBold,
+			ZIndex = 55,
+			Parent = badge,
+		})
+	end
+
+	-- Dragging
+	do
+		local dragging = false
+		local startInput, startPos
+		header.InputBegan:Connect(function(input)
+			if input.UserInputType ~= Enum.UserInputType.MouseButton1
+				and input.UserInputType ~= Enum.UserInputType.Touch then
+				return
+			end
+			dragging = true
+			startInput = input.Position
+			startPos = window.Position
+			input.Changed:Connect(function()
+				if input.UserInputState == Enum.UserInputState.End then
+					dragging = false
+				end
+			end)
+		end)
+		UserInputService.InputChanged:Connect(function(input)
+			if not dragging then return end
+			if input.UserInputType ~= Enum.UserInputType.MouseMovement
+				and input.UserInputType ~= Enum.UserInputType.Touch then
+				return
+			end
+			local delta = input.Position - startInput
+			window.Position = UDim2.new(
+				startPos.X.Scale, startPos.X.Offset + delta.X / uiScale.Scale,
+				startPos.Y.Scale, startPos.Y.Offset + delta.Y / uiScale.Scale
+			)
+		end)
+	end
+
+	-- Statistics panel
+	local statValues = {}
+	do
+		local statsPanel = make("Frame", {
+			Name = "Stats",
+			Size = UDim2.new(0, 236, 1, -100),
+			Position = UDim2.new(0, 14, 0, 56),
+			BackgroundColor3 = palette.panel,
+			BorderSizePixel = 0,
+			ZIndex = 51,
+			Parent = window,
+		})
+		corner(statsPanel, 8)
+		stroke(statsPanel, palette.line, 1, 0.93)
+
+		local heading = label(statsPanel, "STATISTICS", 10, palette.muted, Enum.Font.GothamBold)
+		heading.Size = UDim2.new(0, 120, 0, 14)
+		heading.Position = UDim2.new(0, 14, 0, 12)
+
+		make("Frame", {
+			Size = UDim2.new(1, -28, 0, 1),
+			Position = UDim2.new(0, 14, 0, 31),
+			BackgroundColor3 = palette.line,
+			BackgroundTransparency = 0.94,
+			BorderSizePixel = 0,
+			ZIndex = 53,
+			Parent = statsPanel,
+		})
+
+		local statusDot = make("Frame", {
+			Size = UDim2.new(0, 7, 0, 7),
+			Position = UDim2.new(1, -86, 0, 16),
+			BackgroundColor3 = palette.muted,
+			BorderSizePixel = 0,
+			ZIndex = 53,
+			Parent = statsPanel,
+		})
+		corner(statusDot, 4)
+		UI.statusDot = statusDot
+
+		local statusText = label(statsPanel, "Idle", 10, palette.text, Enum.Font.GothamBold)
+		statusText.Size = UDim2.new(0, 62, 0, 14)
+		statusText.Position = UDim2.new(1, -74, 0, 12)
+		UI.statusText = statusText
+
+		local list = make("Frame", {
+			Size = UDim2.new(1, -20, 1, -48),
+			Position = UDim2.new(0, 10, 0, 38),
+			BackgroundTransparency = 1,
+			ZIndex = 52,
+			Parent = statsPanel,
+		})
+		make("UIListLayout", { Padding = UDim.new(0, 6), SortOrder = Enum.SortOrder.LayoutOrder, Parent = list })
+
+		local cards = {
+			{ id = "timer", label = "Session", value = "00:00:00", accent = Color3.fromRGB(255, 196, 70) },
+			{ id = "collected", label = "Collected", value = "0", accent = Color3.fromRGB(244, 91, 105) },
+			{ id = "cph", label = "Collected / hr", value = "0", accent = Color3.fromRGB(52, 211, 153) },
+			{ id = "drops", label = "Drops seen", value = "0", accent = Color3.fromRGB(251, 146, 60) },
+			{ id = "total", label = "Total collected", value = "0", accent = Color3.fromRGB(167, 139, 250) },
+		}
+
+		for index, card in ipairs(cards) do
+			local row = make("Frame", {
+				Size = UDim2.new(1, 0, 0, 44),
+				BackgroundColor3 = palette.card,
+				BorderSizePixel = 0,
+				LayoutOrder = index,
+				ZIndex = 53,
+				Parent = list,
+			})
+			corner(row, 6)
+			stroke(row, palette.line, 1, 0.95)
+			make("UIGradient", {
+				Color = ColorSequence.new(palette.card, Color3.fromRGB(28, 22, 25)),
+				Rotation = 90,
+				Parent = row,
+			})
+
+			local bar = make("Frame", {
+				Size = UDim2.new(0, 4, 0, 24),
+				Position = UDim2.new(0, 9, 0.5, -12),
+				BackgroundColor3 = card.accent,
+				BorderSizePixel = 0,
+				ZIndex = 54,
+				Parent = row,
+			})
+			corner(bar, 2)
+			make("UIGradient", {
+				Color = ColorSequence.new(card.accent, card.accent:Lerp(Color3.new(1, 1, 1), 0.25)),
+				Rotation = 90,
+				Parent = bar,
+			})
+
+			local cardLabel = label(row, card.label, 10, palette.muted, Enum.Font.GothamMedium)
+			cardLabel.Size = UDim2.new(0, 100, 1, 0)
+			cardLabel.Position = UDim2.new(0, 24, 0, 0)
+
+			local cardValue = label(row, card.value, 17, palette.text, Enum.Font.GothamBold, Enum.TextXAlignment.Right)
+			cardValue.Size = UDim2.new(0, 100, 1, 0)
+			cardValue.Position = UDim2.new(1, -112, 0, 0)
+			statValues[card.id] = cardValue
+		end
+	end
+	UI.statValues = statValues
+
+	-- Controls panel
+	local startBtn, startGradient, startStroke
+	do
+		local controls = make("Frame", {
+			Name = "Controls",
+			Size = UDim2.new(1, -276, 1, -100),
+			Position = UDim2.new(0, 262, 0, 56),
+			BackgroundColor3 = palette.panel,
+			BorderSizePixel = 0,
+			ZIndex = 51,
+			Parent = window,
+		})
+		corner(controls, 8)
+		stroke(controls, palette.line, 1, 0.93)
+
+		local inner = make("Frame", {
+			Size = UDim2.new(1, -28, 1, -28),
+			Position = UDim2.new(0, 14, 0, 14),
+			BackgroundTransparency = 1,
+			ZIndex = 52,
+			Parent = controls,
+		})
+
+		startBtn = make("TextButton", {
+			Size = UDim2.new(1, 0, 0, 46),
+			BackgroundColor3 = palette.good,
+			BorderSizePixel = 0,
+			AutoButtonColor = false,
+			Text = "Start Farm",
+			Font = Enum.Font.GothamBold,
+			TextSize = 15,
+			TextColor3 = Color3.new(1, 1, 1),
+			ZIndex = 53,
+			Parent = inner,
+		})
+		corner(startBtn, 8)
+		startStroke = stroke(startBtn, Color3.new(1, 1, 1), 1, 0.9)
+		startGradient = make("UIGradient", {
+			Color = ColorSequence.new(palette.good, Color3.fromRGB(103, 216, 138)),
+			Rotation = 0,
+			Parent = startBtn,
+		})
+		startBtn.MouseEnter:Connect(function() fade(startBtn, "BackgroundTransparency", 0.12) end)
+		startBtn.MouseLeave:Connect(function() fade(startBtn, "BackgroundTransparency", 0) end)
+
+		-- Activity readout
+		local activityLabel = label(inner, "INVISIBILITY: ALWAYS ON", 10, palette.muted, Enum.Font.GothamBold)
+		activityLabel.Size = UDim2.new(1, 0, 0, 12)
+		activityLabel.Position = UDim2.new(0, 2, 0, 52)
+
+		local activityValue = label(inner, "Hiding", 12, palette.accentB, Enum.Font.GothamMedium)
+		activityValue.Size = UDim2.new(1, 0, 0, 16)
+		activityValue.Position = UDim2.new(0, 2, 0, 66)
+		UI.activityValue = activityValue
+
+		-- Region dropdown
+		local regionLabel = label(inner, "REGION", 10, palette.muted, Enum.Font.GothamBold)
+		regionLabel.Size = UDim2.new(1, 0, 0, 12)
+		regionLabel.Position = UDim2.new(0, 2, 0, 88)
+
+		local regionBtn = make("TextButton", {
+			Size = UDim2.new(1, 0, 0, 32),
+			Position = UDim2.new(0, 0, 0, 100),
+			BackgroundColor3 = palette.card,
+			BorderSizePixel = 0,
+			AutoButtonColor = false,
+			Text = "",
+			ZIndex = 53,
+			Parent = inner,
+		})
+		corner(regionBtn, 6)
+		local regionStroke = stroke(regionBtn, palette.line, 1, 0.92)
+		hoverTint(regionBtn, palette.hover)
+		local regionText = label(regionBtn, settings.country or REGIONS[1], 12, palette.text)
+		regionText.Size = UDim2.new(1, -40, 1, 0)
+		regionText.Position = UDim2.new(0, 12, 0, 0)
+		regionText.ZIndex = 54
+		local arrow = label(regionBtn, ">", 12, palette.muted, Enum.Font.GothamBold, Enum.TextXAlignment.Center)
+		arrow.Size = UDim2.new(0, 24, 1, 0)
+		arrow.Position = UDim2.new(1, -30, 0, 0)
+		arrow.Rotation = 90
+		arrow.ZIndex = 54
+
+		local ROW_H = 28
+		local dropdown = make("ScrollingFrame", {
+			Size = UDim2.new(1, 0, 0, 0),
+			Position = UDim2.new(0, 0, 0, 136),
+			BackgroundColor3 = Color3.fromRGB(22, 17, 20),
+			BorderSizePixel = 0,
+			CanvasSize = UDim2.new(0, 0, 0, #REGIONS * ROW_H),
+			ScrollBarThickness = 3,
+			ScrollBarImageColor3 = palette.muted,
+			ClipsDescendants = true,
+			Visible = false,
+			ZIndex = 200,
+			Parent = inner,
+		})
+		corner(dropdown, 6)
+		stroke(dropdown, palette.line, 1, 0.85)
+		make("UIListLayout", { SortOrder = Enum.SortOrder.LayoutOrder, Parent = dropdown })
+
+		local dropdownOpen = false
+		local function closeDropdown()
+			dropdownOpen = false
+			fade(arrow, "Rotation", 90, 0.18)
+			fade(regionStroke, "Transparency", 0.92, 0.18)
+			fade(dropdown, "Size", UDim2.new(1, 0, 0, 0), 0.15)
+			task.delay(0.16, function()
+				if not dropdownOpen then dropdown.Visible = false end
+			end)
+		end
+		local function openDropdown()
+			dropdownOpen = true
+			dropdown.Visible = true
+			fade(arrow, "Rotation", 270, 0.18)
+			fade(regionStroke, "Transparency", 0.6, 0.18)
+			fade(dropdown, "Size", UDim2.new(1, 0, 0, math.min(#REGIONS, 5) * ROW_H), 0.18)
+		end
+		regionBtn.MouseButton1Click:Connect(function()
+			if dropdownOpen then closeDropdown() else openDropdown() end
+		end)
+
+		for index, region in ipairs(REGIONS) do
+			local opt = make("TextButton", {
+				Name = region,
+				LayoutOrder = index,
+				Size = UDim2.new(1, 0, 0, ROW_H),
+				BackgroundColor3 = palette.accentB,
+				BackgroundTransparency = 1,
+				AutoButtonColor = false,
+				Font = Enum.Font.Gotham,
+				Text = "   " .. region,
+				TextXAlignment = Enum.TextXAlignment.Left,
+				TextColor3 = region == settings.country and palette.accentA or palette.text,
+				TextSize = 12,
+				ZIndex = 201,
+				Parent = dropdown,
+			})
+			opt.MouseEnter:Connect(function() fade(opt, "BackgroundTransparency", 0.8, 0.12) end)
+			opt.MouseLeave:Connect(function() fade(opt, "BackgroundTransparency", 1, 0.12) end)
+			opt.MouseButton1Click:Connect(function()
+				settings.country = region
+				regionText.Text = region
+				closeDropdown()
+				saveSettings()
+			end)
+		end
+
+		-- Toggle buttons (same helper as GarouFarm)
+		local function makeToggle(pos, onText, offText, initial, onColor, offColor, onChange)
+			local btn = make("TextButton", {
+				Size = UDim2.new(0.5, -5, 0, 40),
+				Position = pos,
+				BackgroundColor3 = initial and onColor or offColor,
+				BorderSizePixel = 0,
+				AutoButtonColor = false,
+				Text = initial and onText or offText,
+				Font = Enum.Font.GothamBold,
+				TextSize = 12,
+				TextColor3 = Color3.new(1, 1, 1),
+				ZIndex = 53,
+				Parent = inner,
+			})
+			corner(btn, 6)
+			stroke(btn, palette.line, 1, 0.9)
+			btn.MouseEnter:Connect(function() fade(btn, "BackgroundTransparency", 0.12) end)
+			btn.MouseLeave:Connect(function() fade(btn, "BackgroundTransparency", 0) end)
+
+			local state = initial == true
+			local function apply(newState)
+				state = newState == true
+				btn.Text = state and onText or offText
+				fade(btn, "BackgroundColor3", state and onColor or offColor, 0.18)
+				getgenv().DoServerHop = state
+				if onChange then onChange(state) end
+			end
+
+			btn.MouseButton1Click:Connect(function() apply(not state) end)
+			return btn, apply
+		end
+
+		makeToggle(UDim2.new(0, 0, 0, 142), "Server Hop: ON", "Server Hop: OFF",
+			settings.doServerHop, palette.good, palette.off, function(state)
+				settings.doServerHop = state
+				getgenv().DoServerHop = state
+				saveSettings()
+			end)
+
+		makeToggle(UDim2.new(0.5, 5, 0, 142), "Render: On", "Render: Off",
+			settings.renderEnabled, palette.accentA, palette.bad, function(state)
+				settings.renderEnabled = state
+				getgenv().renderEnabled = state
+				pcall(function() RunService:Set3dRenderingEnabled(state) end)
+				saveSettings()
+			end)
+
+		local hopBtn = make("TextButton", {
+			Size = UDim2.new(1, 0, 0, 40),
+			Position = UDim2.new(0, 0, 0, 192),
+			BackgroundColor3 = palette.card,
+			BorderSizePixel = 0,
+			AutoButtonColor = false,
+			Text = "Hop Server",
+			Font = Enum.Font.GothamBold,
+			TextSize = 13,
+			TextColor3 = palette.text,
+			ZIndex = 53,
+			Parent = inner,
+		})
+		corner(hopBtn, 6)
+		stroke(hopBtn, palette.line, 1, 0.88)
+		hoverTint(hopBtn, palette.hover)
+		hopBtn.MouseButton1Click:Connect(function()
+			print("[ChillHub] Hop server manually...")
+			doHopServer(true)
+		end)
+	end
+
+	make("Frame", {
+		Size = UDim2.new(1, -28, 0, 1),
+		Position = UDim2.new(0, 14, 1, -36),
+		BackgroundColor3 = palette.line,
+		BackgroundTransparency = 0.92,
+		BorderSizePixel = 0,
+		ZIndex = 51,
+		Parent = window,
+	})
+	local footer = label(window, "ChillHub Gingerbread Farm", 11, palette.muted, Enum.Font.GothamBold, Enum.TextXAlignment.Center)
+	footer.Size = UDim2.new(1, 0, 0, 26)
+	footer.Position = UDim2.new(0, 0, 1, -31)
+	footer.ZIndex = 51
+
+	-- Minimize / close
+	local minimized = false
+	minBtn.MouseButton1Click:Connect(function()
+		minimized = not minimized
+		minBtn.Text = minimized and "+" or "-"
+		TweenService:Create(window, TweenInfo.new(0.3), {
+			Size = minimized and UDim2.new(0, WINDOW_W, 0, 46) or UDim2.new(0, WINDOW_W, 0, WINDOW_H),
+		}):Play()
+	end)
+	closeBtn.MouseButton1Click:Connect(function()
+		screenGui:Destroy()
+	end)
+
+	-- Responsive scale + entry animation (same as GarouFarm)
+	local function updateScale()
+		local cam = workspace.CurrentCamera
+		if cam then
+			local vp = cam.ViewportSize
+			uiScale.Scale = math.min(vp.X * 0.62 / WINDOW_W, vp.Y * 0.62 / WINDOW_H, 1)
+		end
+	end
+	updateScale()
+	workspace:GetPropertyChangedSignal("CurrentCamera"):Connect(updateScale)
+	if workspace.CurrentCamera then
+		workspace.CurrentCamera:GetPropertyChangedSignal("ViewportSize"):Connect(updateScale)
+	end
+	window.Size = UDim2.new(0, 0, 0, 0)
+	TweenService:Create(window, TweenInfo.new(0.6, Enum.EasingStyle.Back, Enum.EasingDirection.Out), {
+		Size = UDim2.new(0, WINDOW_W, 0, WINDOW_H),
+	}):Play()
+
+	-- Start / Stop Farm button
+	local function setFarmEnabled(state)
+		Farm.enabled = state == true
+		if Farm.enabled then
+			startBtn.Text = "Stop Farm"
+			startGradient.Color = ColorSequence.new(palette.bad, Color3.fromRGB(255, 112, 112))
+			fade(startStroke, "Transparency", 0.7, 0.2)
+			UI.statusText.Text = "Running"
+			fade(UI.statusDot, "BackgroundColor3", palette.good, 0.2)
+		else
+			startBtn.Text = "Start Farm"
+			startGradient.Color = ColorSequence.new(palette.good, Color3.fromRGB(103, 216, 138))
+			fade(startStroke, "Transparency", 0.9, 0.2)
+			UI.statusText.Text = "Idle"
+			fade(UI.statusDot, "BackgroundColor3", palette.muted, 0.2)
+			Farm.currentDrop = nil
+			Farm.forceSafeOnce = true
+		end
+	end
+	startBtn.MouseButton1Click:Connect(function()
+		setFarmEnabled(not Farm.enabled)
+	end)
+	UI.setFarmEnabled = setFarmEnabled
+
+	-- Auto-start like GarouFarm (flag5 = true on load)
+	setFarmEnabled(true)
+end
+
+-- ---------------------------------------------------------------------------
+-- Server hopping (same flow / remote as GarouFarm)
+-- ---------------------------------------------------------------------------
+local hopInProgress = false
+local hopForce = false
+
+local function queueReexec()
+	local scriptCode = string.format([[getgenv().TimeFarmed = %d
+getgenv().SavedTotalCollected = %d
+getgenv().SavedSessionStart = %d
+getgenv().DoServerHop = %s
+getgenv().renderEnabled = %s
+]], Farm.timeFarmed, Farm.totalCollected, Farm.sessionStart,
+		tostring(settings.doServerHop), tostring(settings.renderEnabled))
+
+	local url = REEXEC_URL or ""
+	scriptCode = scriptCode .. string.format([[task.wait(3)
+local _url = %q
+if _url == "" then return end
+pcall(function() loadstring(game:HttpGet(_url))() end)
+]], url)
+
+	local queueOnTeleport = queue_on_teleport or (syn and syn.queue_on_teleport)
+	if type(queueOnTeleport) == "function" then
+		pcall(queueOnTeleport, scriptCode)
+	end
+end
+
+local function chooseServer(data)
+	if type(data) ~= "table" or type(data.servers) ~= "table" then return nil end
+	local candidates = {}
+	for _, server in ipairs(data.servers) do
+		local count = server.players
+		if count and count >= 10 and count <= 13 and server.id ~= game.JobId then
+			table.insert(candidates, server)
+		end
+	end
+	if #candidates == 0 then
+		for _, server in ipairs(data.servers) do
+			if server.id ~= game.JobId and (not server.players or server.players < 18) then
+				table.insert(candidates, server)
+			end
+		end
+	end
+	if #candidates == 0 then return nil end
+	return candidates[math.random(1, #candidates)]
+end
+
+function doHopServer(force)
+	if hopInProgress then return end
+	if not force and not settings.doServerHop then return end
+	hopInProgress = true
+	hopForce = force == true
+
+	queueReexec()
+
+	task.spawn(function()
+		while true do
+			local ok, data = pcall(function()
+				return game:GetService("ReplicatedStorage"):WaitForChild("Ranked"):WaitForChild("GetServerBrowserData"):InvokeServer({
+					QueryV2 = true,
+					Page = 1,
+					Filters = {
+						Countries = { [settings.country or REGIONS[1]] = true },
+						Tags = {},
+						HideFull = true,
+						HideTagged = false,
+						FriendsOnly = false,
+						HidePassword = false,
+					},
+					limit = 60,
+					Category = "Server List",
+					Region = settings.country or REGIONS[1],
+					Sort = { Keys = { { By = "kills", Dir = "low" } } },
+					Search = "",
+					notFull = false,
+				})
+			end)
+			local chosen = ok and chooseServer(data) or nil
+			if chosen then
+				pcall(function()
+					TeleportService:TeleportToPlaceInstance(game.PlaceId, chosen.id, LocalPlayer)
+				end)
+			end
+			task.wait(3)
+			if not hopForce then break end
+		end
+		hopInProgress = false
+		hopForce = false
+	end)
+end
+
+-- Auto hop when server is empty, no drops for a while, or long session
+task.spawn(function()
+	local startedAt = os.clock()
+	while true do
+		task.wait(2)
+		if not settings.doServerHop or not Farm.enabled or hopInProgress then
+			startedAt = os.clock()
+			continue
+		end
+		local lowPlayers = #Players:GetPlayers() <= LOW_PLAYER_COUNT
+		local longSession = os.clock() - startedAt >= HOP_AFTER_SECONDS
+		local noDrops = os.clock() - Farm.lastDropAt >= NO_DROP_HOP_SECONDS
+		if lowPlayers or longSession or noDrops then
+			print("[ChillHub] Auto hop triggered")
+			doHopServer(false)
+			startedAt = os.clock()
+		end
+	end
+end)
+
+-- ---------------------------------------------------------------------------
+-- Main Heartbeat: continuous invisibility + gingerbread farm movement
+-- ---------------------------------------------------------------------------
+local lastScanAt = 0
+local scanInterval = 0.2
+
+RunService.Heartbeat:Connect(function()
+	if Invis.busy then return end
+	local char = LocalPlayer.Character
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	local root = char and char:FindFirstChild("HumanoidRootPart")
+	if not (hum and root) or hum.Health <= 0 then return end
+
+	Invis.busy = true
+
+	local savedCF, savedVel = root.CFrame, root.AssemblyLinearVelocity
+	pcall(function() char:SetAttribute("NoHeadLerp", true) end)
+	applyLocalGhost(char)
+
+	-- Play displacement animation for one render step (always active invisibility)
+	if Invis.animHumanoid ~= hum then
+		stopInvisAnim()
+		Invis.animHumanoid = hum
+	end
+	local animator = hum:FindFirstChildOfClass("Animator")
+	local track = nil
+	if animator then
+		if not (Invis.track and Invis.track.Parent) then
+			local anim = Instance.new("Animation")
+			anim.AnimationId = INVIS_ANIM_ID
+			Invis.track = animator:LoadAnimation(anim)
+			Invis.track.Priority = Enum.AnimationPriority.Action4
+			Invis.track:Play()
+			Invis.track:AdjustSpeed(0)
+			Invis.track:AdjustWeight(2e9)
+		end
+		track = Invis.track
+		pcall(function()
+			if not track.IsPlaying then track:Play() end
+			track:AdjustSpeed(0)
+			track:AdjustWeight(2e9)
+			track.TimePosition = INVIS_ANIM_TIME
+		end)
+	end
+
+	-- Decide movement target BEFORE the render step so teleporting happens
+	-- while the character is displaced/invisible.
+	local desiredCF = nil
+	local now = os.clock()
+
+	if Farm.enabled then
+		if now - lastScanAt >= scanInterval then
+			lastScanAt = now
+			local valid = getValidDrops()
+			if #valid > 0 then
+				Farm.lastDropAt = now
+				Farm.dropsSeen = math.max(Farm.dropsSeen, #valid)
+			end
+
+			local best = pickBestDrop(valid)
+			if best then
+				if Farm.currentDrop ~= best.inst then
+					Farm.currentDrop = best.inst
+					Farm.dropEnterAt = now
+				end
+				Farm.currentDropPos = best.position
+			else
+				Farm.currentDrop = nil
+				Farm.currentDropPos = nil
+			end
+		end
+
+		if Farm.currentDrop and Farm.currentDrop.Parent and Farm.currentDropPos then
+			if now - Farm.dropEnterAt <= MAX_DROP_DWELL then
+				-- Stay on top of the drop until it disappears / attribute increases
+				desiredCF = CFrame.new(Farm.currentDropPos + Vector3.new(0, 2.5, 0))
+				Farm.activity = "Collecting"
+			else
+				Farm.currentDrop = nil
+				Farm.currentDropPos = nil
+				Farm.forceSafeOnce = true
+			end
+		end
+
+		if not Farm.currentDrop or Farm.forceSafeOnce then
+			desiredCF = CFrame.new(SAFE_POSITION)
+			Farm.activity = "Hiding"
+			Farm.forceSafeOnce = false
+		end
+	elseif Farm.forceSafeOnce then
+		desiredCF = CFrame.new(SAFE_POSITION)
+		Farm.activity = "Hiding"
+		Farm.forceSafeOnce = false
+	end
+
+	RunService.RenderStepped:Wait()
+
+	if desiredCF then
+		root.CFrame = desiredCF
+		root.AssemblyLinearVelocity = Vector3.zero
+		root.AssemblyAngularVelocity = Vector3.zero
+	else
+		root.CFrame = savedCF
+	end
+
+	if track and track.IsPlaying then
+		pcall(function() track:Stop() end)
+	end
+	Invis.busy = false
+end)
+
+-- ---------------------------------------------------------------------------
+-- UI stat updates
+-- ---------------------------------------------------------------------------
+task.spawn(function()
+	while UI.screenGui and UI.screenGui.Parent do
+		task.wait(1)
+		if Farm.enabled then
+			Farm.timeFarmed = Farm.timeFarmed + 1
+			getgenv_.TimeFarmed = Farm.timeFarmed
+		end
+		local t = Farm.timeFarmed
+		local v = UI.statValues
+		if v then
+			v.timer.Text = string.format("%02d:%02d:%02d",
+				math.floor(t / 3600), math.floor(t % 3600 / 60), t % 60)
+			v.collected.Text = tostring(Farm.collected)
+			v.cph.Text = tostring(math.floor(Farm.collected / math.max(t / 3600, 1 / 3600)))
+			v.drops.Text = tostring(Farm.dropsSeen)
+			v.total.Text = tostring(Farm.totalCollected)
+		end
+		if UI.activityValue then
+			UI.activityValue.Text = Farm.enabled and Farm.activity or "Hiding"
+		end
+	end
+end)
+
+-- Keep the player safe from falling through the world (same guard as GarouFarm)
+pcall(function()
+	workspace:GetPropertyChangedSignal("FallenPartsDestroyHeight"):Connect(function()
+		if workspace.FallenPartsDestroyHeight == workspace.FallenPartsDestroyHeight then
+			workspace.FallenPartsDestroyHeight = 0/0
+		end
+	end)
+	workspace.FallenPartsDestroyHeight = 0/0
+end)
+
+print("[ChillHub] Gingerbread Farm loaded | safe point:", SAFE_POSITION)
