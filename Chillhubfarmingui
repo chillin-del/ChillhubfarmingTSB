@@ -1,0 +1,499 @@
+--[[
+	ChillHub Farm UI Template (GarouFarm-style)
+	Reusable UI for farm scripts. Copy/require and customize.
+
+	Usage:
+		local FarmUI = loadstring(readfile("FarmUI.lua"))() -- or paste module
+		local ui = FarmUI.new({
+			title = "My Farm",
+			subtitle = "TSB Auto Farm",
+			footer = "ChillHub My Farm",
+			windowName = "ChillHubMyFarm",
+			size = { 680, 440 },
+			storageKey = "MyFarmSettings.json", -- optional
+			defaults = { doServerHop = true, renderEnabled = false },
+		})
+
+		-- Stats (auto-updated by you)
+		local stats = ui:addStats({
+			{ id = "timer", label = "Session", value = "00:00:00", accent = Color3.fromRGB(255,196,70) },
+			{ id = "earned", label = "Collected", value = "0", accent = Color3.fromRGB(244,91,105) },
+		})
+		stats:set("earned", "123")
+
+		-- Activity
+		ui:setActivity("Hiding")
+
+		-- Toggles / buttons / dropdown
+		ui:addToggle({ textOn="Auto Hop: ON", textOff="Auto Hop: OFF", initial=true, onColor=ui.palette.good, offColor=ui.palette.off, onChange=function(v) end })
+		ui:addButton({ text="Hop Server", onClick=function() end })
+		ui:addDropdown({ label="REGION", options={"United States","Singapore"}, initial="United States", onSelect=function(v) end })
+
+		-- State
+		ui:setState("Idle") -- Idle / Farming / Hop
+		ui:setStatus("Status text")
+		ui:setTeleport("Teleport: ...")
+		ui:onFarmToggle(function(enabled) end)
+		ui:onClose(function() end)
+]]
+
+local FarmUI = {}
+FarmUI.__index = FarmUI
+
+local function svc(name)
+	local ok, s = pcall(game.GetService, game, name)
+	if ok then return s end
+	return nil
+end
+
+local Players = svc("Players") or game:GetService("Players")
+local TweenService = svc("TweenService") or game:GetService("TweenService")
+local UserInputService = svc("UserInputService")
+local HttpService = svc("HttpService")
+local CoreGui = svc("CoreGui") or game:GetService("CoreGui")
+local LocalPlayer = Players.LocalPlayer
+
+local function corner(parent, r)
+	local u = Instance.new("UICorner")
+	u.CornerRadius = UDim.new(0, r or 8)
+	u.Parent = parent
+	return u
+end
+
+local function stroke(parent, color, thickness, transparency)
+	local s = Instance.new("UIStroke")
+	s.Color = color
+	s.Thickness = thickness or 1
+	s.Transparency = transparency or 0
+	s.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+	s.Parent = parent
+	return s
+end
+
+local function pad(parent, l, t, r, b)
+	local p = Instance.new("UIPadding")
+	p.PaddingLeft = UDim.new(0, l or 0)
+	p.PaddingTop = UDim.new(0, t or 0)
+	p.PaddingRight = UDim.new(0, r or l or 0)
+	p.PaddingBottom = UDim.new(0, b or t or 0)
+	p.Parent = parent
+	return p
+end
+
+local function make(class, props)
+	local inst = Instance.new(class)
+	for k, v in pairs(props or {}) do
+		inst[k] = v
+	end
+	return inst
+end
+
+local function label(parent, text, size, color, font, xAlign)
+	return make("TextLabel", {
+		BackgroundTransparency = 1,
+		Text = text or "",
+		Font = font or Enum.Font.Gotham,
+		TextSize = size or 14,
+		TextColor3 = color or Color3.new(1, 1, 1),
+		TextXAlignment = xAlign or Enum.TextXAlignment.Left,
+		Parent = parent,
+	})
+end
+
+function FarmUI.new(opts)
+	opts = opts or {}
+	local self = setmetatable({}, FarmUI)
+
+	self.palette = {
+		bg = Color3.fromRGB(16, 13, 15),
+		bg2 = Color3.fromRGB(25, 19, 23),
+		panel = Color3.fromRGB(31, 24, 29),
+		card = Color3.fromRGB(38, 30, 36),
+		line = Color3.fromRGB(88, 44, 62),
+		lineSoft = Color3.fromRGB(64, 50, 58),
+		accentA = Color3.fromRGB(255, 86, 122),
+		accentB = Color3.fromRGB(255, 196, 70),
+		good = Color3.fromRGB(52, 211, 153),
+		bad = Color3.fromRGB(239, 68, 68),
+		off = Color3.fromRGB(84, 72, 80),
+		text = Color3.fromRGB(247, 244, 245),
+		muted = Color3.fromRGB(186, 174, 180),
+		hover = Color3.fromRGB(48, 37, 44),
+	}
+	self.opts = opts
+	self.state = "Idle"
+	self.activity = "Idle"
+	self.callbacks = { farmToggle = nil, close = nil }
+	self.statValues = {}
+	self.toggles = {}
+	self._dropdownOpen = false
+
+	local palette = self.palette
+	local WINDOW_W = (opts.size and opts.size[1]) or 680
+	local WINDOW_H = (opts.size and opts.size[2]) or 400
+	local windowName = opts.windowName or "ChillHubFarmUI"
+
+	pcall(function()
+		local old = CoreGui:FindFirstChild(windowName)
+		if old then old:Destroy() end
+	end)
+
+	local screenGui = make("ScreenGui", {
+		Name = windowName,
+		ResetOnSpawn = false,
+		DisplayOrder = 999,
+		ZIndexBehavior = Enum.ZIndexBehavior.Global,
+		IgnoreGuiInset = true,
+		Parent = CoreGui,
+	})
+	self.screenGui = screenGui
+
+	local window = make("Frame", {
+		Name = "Window",
+		Size = UDim2.new(0, WINDOW_W, 0, WINDOW_H),
+		Position = UDim2.new(0.5, 0, 0.5, 0),
+		AnchorPoint = Vector2.new(0.5, 0.5),
+		BackgroundColor3 = palette.bg,
+		BorderSizePixel = 0,
+		ClipsDescendants = true,
+		ZIndex = 50,
+		Parent = screenGui,
+	})
+	self.window = window
+	self.WINDOW_W, self.WINDOW_H = WINDOW_W, WINDOW_H
+	corner(window, 10)
+	stroke(window, palette.line, 1, 0.88)
+	make("UIGradient", { Color = ColorSequence.new(Color3.fromRGB(31,23,27), Color3.fromRGB(13,10,12)), Rotation = 90, Parent = window })
+
+	local topGlow = make("Frame", { Size = UDim2.new(1, -24, 0, 2), Position = UDim2.new(0, 12, 0, 0), BackgroundColor3 = Color3.new(1,1,1), BorderSizePixel = 0, ZIndex = 60, Parent = window })
+	corner(topGlow, 1)
+	make("UIGradient", { Color = ColorSequence.new(palette.accentA, palette.accentB), Parent = topGlow })
+
+	local title = label(window, opts.title or "Farm", 20, palette.text, Enum.Font.GothamBold)
+	title.Position = UDim2.new(0, 18, 0, 12); title.Size = UDim2.new(0, 260, 0, 24); title.ZIndex = 60
+	local accentLine = make("Frame", { Size = UDim2.new(0, 140, 0, 2), Position = UDim2.new(0, 18, 0, 39), BackgroundColor3 = Color3.new(1,1,1), BorderSizePixel = 0, ZIndex = 60, Parent = window })
+	corner(accentLine, 1)
+	make("UIGradient", { Color = ColorSequence.new(palette.accentA, palette.accentB), Parent = accentLine })
+	local subtitle = label(window, opts.subtitle or "Auto Farm", 11, palette.muted, Enum.Font.Gotham)
+	subtitle.Position = UDim2.new(0, 18, 0, 46); subtitle.Size = UDim2.new(0, 340, 0, 16); subtitle.ZIndex = 60
+
+	-- Window controls
+	local function makeTopBtn(txt, xOff, color)
+		local b = make("TextButton", { Size = UDim2.new(0, 28, 0, 28), Position = UDim2.new(1, xOff, 0, 10), AnchorPoint = Vector2.new(1,0), BackgroundColor3 = palette.panel, BorderSizePixel = 0, AutoButtonColor = false, Text = txt, Font = Enum.Font.GothamBold, TextSize = 14, TextColor3 = color or palette.muted, ZIndex = 70, Parent = window })
+		corner(b, 6); stroke(b, palette.lineSoft, 1, 0.9)
+		return b
+	end
+	local closeBtn = makeTopBtn("X", -10, palette.text)
+	local minBtn = makeTopBtn("-", -42, palette.text)
+
+	-- Drag
+	local dragging, dragStart, startPos
+	local function updateDrag(input)
+		local delta = input.Position - dragStart
+		window.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y)
+	end
+	window.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			dragging = true; dragStart = input.Position; startPos = window.Position
+			input.Changed:Connect(function() if input.UserInputState == Enum.UserInputState.End then dragging = false end end)
+		end
+	end)
+	if UserInputService then
+		UserInputService.InputChanged:Connect(function(input)
+			if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+				updateDrag(input)
+			end
+		end)
+	end
+
+	-- Left stats panel
+	local statsPanel = make("Frame", { Name = "StatsPanel", Size = UDim2.new(0.56, -22, 1, -116), Position = UDim2.new(0, 14, 0, 74), BackgroundColor3 = palette.bg2, BorderSizePixel = 0, ZIndex = 51, Parent = window })
+	corner(statsPanel, 8); stroke(statsPanel, palette.lineSoft, 1, 0.92)
+	self.statsPanel = statsPanel
+	self._statsNextY = 52
+
+	-- Right settings panel
+	local settingsPanel = make("Frame", { Name = "SettingsPanel", Size = UDim2.new(0.44, -20, 1, -116), Position = UDim2.new(0.56, 6, 0, 74), BackgroundColor3 = palette.bg2, BorderSizePixel = 0, ZIndex = 51, Parent = window })
+	corner(settingsPanel, 8); stroke(settingsPanel, palette.lineSoft, 1, 0.92)
+	self.settingsPanel = settingsPanel
+	self._settingsY = 52
+
+	local settingsTitle = label(settingsPanel, "Settings", 20, palette.text, Enum.Font.GothamBold)
+	settingsTitle.Position = UDim2.new(0, 16, 0, 14); settingsTitle.Size = UDim2.new(1, -32, 0, 24); settingsTitle.ZIndex = 52
+	self.settingsInner = make("Frame", { BackgroundTransparency = 1, Size = UDim2.new(1, -28, 1, -56), Position = UDim2.new(0, 14, 0, 46), ZIndex = 52, Parent = settingsPanel })
+
+	-- Top status/activity
+	local statusLabel = label(window, "Idle", 14, palette.accentA, Enum.Font.GothamBold, Enum.TextXAlignment.Right)
+	statusLabel.Position = UDim2.new(1, -84, 0, 14); statusLabel.Size = UDim2.new(0, 260, 0, 20); statusLabel.ZIndex = 60
+	self.statusLabel = statusLabel
+	local teleportLabel = label(window, "", 11, palette.accentB, Enum.Font.Gotham, Enum.TextXAlignment.Right)
+	teleportLabel.Position = UDim2.new(1, -84, 0, 36); teleportLabel.Size = UDim2.new(0, 320, 0, 16); teleportLabel.ZIndex = 60
+	self.teleportLabel = teleportLabel
+
+	-- Footer
+	make("Frame", { Size = UDim2.new(1, -28, 0, 1), Position = UDim2.new(0, 14, 1, -36), BackgroundColor3 = palette.line, BackgroundTransparency = 0.92, BorderSizePixel = 0, ZIndex = 51, Parent = window })
+	local footer = label(window, opts.footer or "ChillHub Farm", 11, palette.muted, Enum.Font.GothamBold, Enum.TextXAlignment.Center)
+	footer.Size = UDim2.new(1, 0, 0, 26); footer.Position = UDim2.new(0, 0, 1, -31); footer.ZIndex = 51
+
+	-- Minimize/close
+	local minimized = false
+	minBtn.MouseButton1Click:Connect(function()
+		minimized = not minimized
+		TweenService:Create(window, TweenInfo.new(0.22, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+			Size = minimized and UDim2.new(0, WINDOW_W, 0, 46) or UDim2.new(0, WINDOW_W, 0, WINDOW_H)
+		}):Play()
+	end)
+	closeBtn.MouseButton1Click:Connect(function()
+		self:destroy()
+		if self.callbacks.close then pcall(self.callbacks.close) end
+	end)
+
+	-- Scale
+	local uiScale = Instance.new("UIScale")
+	uiScale.Scale = 1
+	uiScale.Parent = window
+	self.uiScale = uiScale
+	local function updateScale()
+		local cam = workspace.CurrentCamera
+		local vp = cam and cam.ViewportSize or Vector2.new(1920, 1080)
+		uiScale.Scale = math.min(vp.X * 0.62 / WINDOW_W, vp.Y * 0.62 / WINDOW_H, 1)
+	end
+	pcall(updateScale)
+	if workspace.CurrentCamera then workspace.CurrentCamera:GetPropertyChangedSignal("ViewportSize"):Connect(updateScale) end
+
+	-- Right-click toggle GUI (simple)
+	if UserInputService then
+		UserInputService.InputBegan:Connect(function(input, gpe)
+			if gpe then return end
+			if input.UserInputType == Enum.UserInputType.MouseButton2 then
+				screenGui.Enabled = not screenGui.Enabled
+			end
+		end)
+	end
+
+	self._minBtn, self._closeBtn = minBtn, closeBtn
+	return self
+end
+
+function FarmUI:destroy()
+	if self.screenGui then pcall(function() self.screenGui:Destroy() end) end
+end
+
+function FarmUI:setState(state)
+	self.state = state
+	if self.statusLabel then self.statusLabel.Text = state or "Idle" end
+end
+
+function FarmUI:setStatus(text)
+	if self.statusLabel then self.statusLabel.Text = text or "" end
+end
+
+function FarmUI:setTeleport(text)
+	if self.teleportLabel then self.teleportLabel.Text = text or "" end
+end
+
+function FarmUI:setActivity(text)
+	self.activity = text or ""
+	if self._activityValue then self._activityValue.Text = self.activity end
+end
+
+function FarmUI:addStats(cards)
+	local palette = self.palette
+	local statsPanel = self.statsPanel
+	local title = label(statsPanel, "Statistics", 20, palette.text, Enum.Font.GothamBold)
+	title.Position = UDim2.new(0, 16, 0, 14); title.Size = UDim2.new(1, -32, 0, 24); title.ZIndex = 52
+
+	local grid = make("Frame", { BackgroundTransparency = 1, Size = UDim2.new(1, -24, 0, 126), Position = UDim2.new(0, 12, 0, 52), ZIndex = 52, Parent = statsPanel })
+	local list = make("UIGridLayout", { CellSize = UDim2.new(0.5, -6, 0, 58), CellPadding = UDim2.new(0, 12, 0, 10), SortOrder = Enum.SortOrder.LayoutOrder, Parent = grid })
+	_ = list
+
+	local statValues = {}
+	for i, def in ipairs(cards or {}) do
+		local card = make("Frame", { BackgroundColor3 = palette.card, BorderSizePixel = 0, LayoutOrder = i, ZIndex = 53, Parent = grid })
+		corner(card, 8); stroke(card, palette.lineSoft, 1, 0.95)
+		local bar = make("Frame", { Size = UDim2.new(1, -20, 0, 2), Position = UDim2.new(0, 10, 0, 0), BackgroundColor3 = def.accent or palette.accentA, BorderSizePixel = 0, ZIndex = 54, Parent = card })
+		corner(bar, 1)
+		local name = label(card, def.label or def.id or "Stat", 10, palette.muted, Enum.Font.GothamBold)
+		name.Position = UDim2.new(0, 10, 0, 10); name.Size = UDim2.new(1, -20, 0, 12); name.ZIndex = 54
+		local value = label(card, def.value or "0", 20, palette.text, Enum.Font.GothamBold)
+		value.Position = UDim2.new(0, 10, 0, 24); value.Size = UDim2.new(1, -20, 0, 24); value.ZIndex = 54
+		statValues[def.id] = value
+	end
+	self.statValues = statValues
+
+	local activityRow = make("Frame", { Size = UDim2.new(1, -24, 0, 30), Position = UDim2.new(0, 12, 0, 198), BackgroundColor3 = Color3.fromRGB(43,31,37), BorderSizePixel = 0, ZIndex = 53, Parent = statsPanel })
+	corner(activityRow, 7); stroke(activityRow, palette.lineSoft, 1, 0.95)
+	local activityTitle = label(activityRow, "ACTIVITY", 10, palette.accentB, Enum.Font.GothamBold)
+	activityTitle.Position = UDim2.new(0, 10, 0, 8); activityTitle.Size = UDim2.new(0, 60, 0, 14); activityTitle.ZIndex = 54
+	local activityValue = label(activityRow, self.activity or "Idle", 12, palette.text, Enum.Font.GothamBold)
+	activityValue.Position = UDim2.new(0, 76, 0, 7); activityValue.Size = UDim2.new(1, -86, 0, 16); activityValue.ZIndex = 54
+	self._activityValue = activityValue
+
+	-- expose setter
+	return {
+		set = function(_, id, value)
+			local v = statValues[id]
+			if v then v.Text = tostring(value) end
+		end,
+		values = statValues,
+	}
+end
+
+function FarmUI:addToggle(opts)
+	opts = opts or {}
+	local palette = self.palette
+	local parent = self.settingsInner
+	local y = opts.y or self._settingsY
+	local wScale = opts.fullWidth and 1 or 0.5
+	local wOffset = opts.fullWidth and 0 or -5
+	local xScale = opts.x or 0
+	local xOffset = opts.xOffset or 0
+
+	local btn = make("TextButton", {
+		Size = UDim2.new(wScale, wOffset, 0, opts.height or 34),
+		Position = UDim2.new(xScale, xOffset, 0, y),
+		BackgroundColor3 = (opts.initial and (opts.onColor or palette.good) or (opts.offColor or palette.off)),
+		BorderSizePixel = 0,
+		AutoButtonColor = false,
+		Text = opts.initial and (opts.textOn or "ON") or (opts.textOff or "OFF"),
+		Font = Enum.Font.GothamBold,
+		TextSize = opts.textSize or 12,
+		TextColor3 = Color3.new(1, 1, 1),
+		ZIndex = 53,
+		Parent = parent,
+	})
+	corner(btn, 6); stroke(btn, palette.line, 1, 0.9)
+
+	local state = opts.initial == true
+	local function apply(newState, fire)
+		state = newState == true
+		btn.Text = state and (opts.textOn or "ON") or (opts.textOff or "OFF")
+		local goal = { BackgroundColor3 = state and (opts.onColor or palette.good) or (opts.offColor or palette.off) }
+		pcall(function() TweenService:Create(btn, TweenInfo.new(0.18, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), goal):Play() end)
+		if fire ~= false and opts.onChange then pcall(opts.onChange, state) end
+	end
+	btn.MouseButton1Click:Connect(function() apply(not state, true) end)
+	if not opts.y then self._settingsY = y + (opts.height or 34) + (opts.gap or 8) end
+	return { button = btn, set = function(_, v) apply(v, false) end, get = function() return state end }
+end
+
+function FarmUI:addButton(opts)
+	opts = opts or {}
+	local palette = self.palette
+	local parent = self.settingsInner
+	local y = opts.y or self._settingsY
+	local btn = make("TextButton", {
+		Size = opts.size or UDim2.new(1, 0, 0, 36),
+		Position = opts.position or UDim2.new(0, 0, 0, y),
+		BackgroundColor3 = opts.color or palette.card,
+		BorderSizePixel = 0,
+		AutoButtonColor = false,
+		Text = opts.text or "Button",
+		Font = Enum.Font.GothamBold,
+		TextSize = opts.textSize or 13,
+		TextColor3 = opts.textColor or palette.text,
+		ZIndex = 53,
+		Parent = parent,
+	})
+	corner(btn, 6); stroke(btn, palette.line, 1, 0.88)
+	btn.MouseButton1Click:Connect(function() if opts.onClick then pcall(opts.onClick) end end)
+	if not opts.y and not opts.position then self._settingsY = y + ((opts.size and opts.size.Y.Offset) or 36) + (opts.gap or 8) end
+	return btn
+end
+
+function FarmUI:addLabel(opts)
+	opts = opts or {}
+	local palette = self.palette
+	local parent = self.settingsInner
+	local y = opts.y or self._settingsY
+	local l = label(parent, opts.text or "", opts.textSize or 11, opts.color or palette.muted, opts.font or Enum.Font.Gotham, opts.align or Enum.TextXAlignment.Left)
+	l.Position = opts.position or UDim2.new(0, 0, 0, y)
+	l.Size = opts.size or UDim2.new(1, 0, 0, 18)
+	l.ZIndex = 53
+	if not opts.y and not opts.position then self._settingsY = y + (opts.size and opts.size.Y.Offset or 18) + (opts.gap or 4) end
+	return l
+end
+
+function FarmUI:addDropdown(opts)
+	opts = opts or {}
+	local palette = self.palette
+	local parent = self.settingsInner
+	local y = opts.y or self._settingsY
+	local selected = opts.initial
+	local labelText = label(parent, opts.label or "SELECT", 10, palette.accentB, Enum.Font.GothamBold)
+	labelText.Position = UDim2.new(0, 0, 0, y); labelText.Size = UDim2.new(1, 0, 0, 14); labelText.ZIndex = 53
+
+	local drop = make("TextButton", {
+		Size = UDim2.new(1, 0, 0, 34),
+		Position = UDim2.new(0, 0, 0, y + 16),
+		BackgroundColor3 = Color3.fromRGB(34, 27, 31),
+		BorderSizePixel = 0,
+		AutoButtonColor = false,
+		Text = "",
+		ZIndex = 54,
+		Parent = parent,
+	})
+	corner(drop, 6); stroke(drop, palette.lineSoft, 1, 0.95)
+	local dropText = label(drop, tostring(selected or (opts.options and opts.options[1]) or ""), 12, palette.text, Enum.Font.GothamMedium)
+	dropText.Position = UDim2.new(0, 10, 0, 0); dropText.Size = UDim2.new(1, -30, 1, 0); dropText.ZIndex = 55
+	local arrow = label(drop, "v", 12, palette.muted, Enum.Font.GothamBold, Enum.TextXAlignment.Center)
+	arrow.Position = UDim2.new(1, -24, 0, 0); arrow.Size = UDim2.new(0, 20, 1, 0); arrow.ZIndex = 55
+
+	local menu = make("Frame", { Size = UDim2.new(1, 0, 0, math.min(#(opts.options or {}), 6) * 28 + 8), Position = UDim2.new(0, 0, 0, y + 54), BackgroundColor3 = Color3.fromRGB(27, 21, 25), BorderSizePixel = 0, Visible = false, ZIndex = 80, Parent = parent })
+	corner(menu, 6); stroke(menu, palette.lineSoft, 1, 0.9)
+	local scroll = make("ScrollingFrame", { Size = UDim2.new(1, -8, 1, -8), Position = UDim2.new(0, 4, 0, 4), BackgroundTransparency = 1, BorderSizePixel = 0, ScrollBarThickness = 3, ScrollBarImageColor3 = palette.accentA, CanvasSize = UDim2.new(0,0,0,0), ZIndex = 81, Parent = menu })
+	local layout = make("UIListLayout", { Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder, Parent = scroll })
+	layout:GetPropertyChangedSignal("AbsoluteContentSize"):Connect(function() scroll.CanvasSize = UDim2.new(0,0,0,layout.AbsoluteContentSize.Y + 4) end)
+
+	local function setSelected(v, fire)
+		selected = v
+		dropText.Text = tostring(v)
+		if fire ~= false and opts.onSelect then pcall(opts.onSelect, v) end
+	end
+
+	for _, opt in ipairs(opts.options or {}) do
+		local b = make("TextButton", { Size = UDim2.new(1, -4, 0, 24), BackgroundColor3 = (opt == selected) and palette.accentA or Color3.fromRGB(42,33,39), BorderSizePixel = 0, AutoButtonColor = false, Text = tostring(opt), Font = Enum.Font.GothamMedium, TextSize = 11, TextColor3 = Color3.new(1,1,1), ZIndex = 82, Parent = scroll })
+		corner(b, 5)
+		b.MouseButton1Click:Connect(function()
+			setSelected(opt, true)
+			menu.Visible = false
+		end)
+	end
+
+	drop.MouseButton1Click:Connect(function() menu.Visible = not menu.Visible end)
+	if not opts.y then self._settingsY = y + 58 + (opts.gap or 8) end
+	return { set = function(_, v) setSelected(v, false) end, get = function() return selected end, menu = menu, button = drop }
+end
+
+-- Simple farm button helper (Idle/Start style)
+function FarmUI:addFarmToggle(opts)
+	opts = opts or {}
+	local palette = self.palette
+	local y = opts.y or self._settingsY
+	local btn = self:addButton({
+		text = opts.textOff or "Start Farm",
+		position = UDim2.new(0, 0, 0, y),
+		size = UDim2.new(1, 0, 0, 44),
+		color = opts.offColor or palette.bad,
+		textColor = Color3.new(1,1,1),
+		onClick = function() end, -- replaced below
+	})
+	local state = opts.initial == true
+	local function apply(v, fire)
+		state = v == true
+		btn.Text = state and (opts.textOn or "Stop Farm") or (opts.textOff or "Start Farm")
+		pcall(function() TweenService:Create(btn, TweenInfo.new(0.18), { BackgroundColor3 = state and (opts.onColor or palette.good) or (opts.offColor or palette.bad) }):Play() end)
+		self:setState(state and "Farming" or "Idle")
+		if fire ~= false and opts.onChange then pcall(opts.onChange, state) end
+		if fire ~= false and self.callbacks.farmToggle then pcall(self.callbacks.farmToggle, state) end
+	end
+	btn.MouseButton1Click:Connect(function() apply(not state, true) end)
+	apply(state, false)
+	if not opts.y then self._settingsY = y + 52 end
+	return { button = btn, set = function(_, v) apply(v, false) end, get = function() return state end }
+end
+
+function FarmUI:onFarmToggle(fn) self.callbacks.farmToggle = fn end
+function FarmUI:onClose(fn) self.callbacks.close = fn end
+
+return FarmUI
